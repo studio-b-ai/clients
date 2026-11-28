@@ -5,11 +5,32 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write # to start CI on the release PR branch (see the last step)
 jobs:
   release-please:
     runs-on: ubuntu-latest
     steps:
       - uses: googleapis/release-please-action@v4
+        id: release
         with:
           release-type: node
           package-name: "@studio-b-ai/clients"
+      # The release PR is opened with the default GITHUB_TOKEN. GitHub holds the
+      # pull_request runs that token triggers ("action_required") until a person
+      # clicks "Approve and run", so the required `test` check never reports and
+      # every release stalls (11/14 and 11/28). workflow_dispatch runs are not
+      # held, so start CI on the release branch here. The `test` job's check run
+      # lands on the branch head commit and satisfies branch protection.
+      - name: Run CI on the release PR branch
+        if: ${{ steps.release.outputs.prs_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_JSON: ${{ steps.release.outputs.pr }}
+        run: |
+          BRANCH=$(jq -r '.headBranchName // empty' <<<"$PR_JSON")
+          if [ -z "$BRANCH" ]; then
+            echo "::error::release-please reported a PR but no head branch; CI was not started on it."
+            exit 1
+          fi
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          echo "Started CI on $BRANCH"
