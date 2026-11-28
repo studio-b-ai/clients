@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # release-please starts this on its release PR branch (see release-please.yml).
+  workflow_dispatch:
 
 jobs:
   test:
