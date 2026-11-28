@@ -5,6 +5,13 @@ All notable changes to `@studio-b-ai/clients` are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2](https://github.com/studio-b-ai/clients/compare/v1.4.1...v1.4.2) (2026-11-28)
+
+
+### Bug Fixes
+
+* **acumatica:** pause pool logins after a lockout refusal ([#53](https://github.com/studio-b-ai/clients/issues/53)) ([69de07c](https://github.com/studio-b-ai/clients/commit/69de07c2e0a635681ee195968e2373f982992dcc))
+
 ## [1.4.1](https://github.com/studio-b-ai/clients/compare/v1.4.0...v1.4.1) (2026-11-14)
 
 
