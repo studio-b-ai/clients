@@ -1,0 +1,12 @@
+---
+description: Acumatica client, session pool, and SOAP
+globs: src/acumatica/**/*
+alwaysApply: false
+---
+
+- REST login is `/entity/auth/login` in `client.ts` (login) and `session-pool.ts` (login and the keepalive ping). SOAP login is `buildLoginXml` in `soap-client.ts`. OData Basic-Auth stays inside `AcumaticaClient.getOData` (`/odata/...`, not cookie auth). Do not add another call site.
+- `createAcumaticaClient()` returns the gateway client when `ACUMATICA_GATEWAY_URL` is set, and the direct client otherwise. Do not hardcode a gateway host.
+- Pool keys and the lockout key are scoped by base URL, account, and company. After a lockout refusal, new logins pause (`loginLockoutBackoffMs`) and checkouts fail closed. If Redis is not ready, the pool degrades to in-memory mode. Keep tests for both paths.
+- `convergeIdleToMaxSize` sheds idle slots down to `maxSize`. Turn it on for at most one pool that shares a Redis prefix, and only the pool with the largest `maxSize`.
+- A SOAP detail-line add is `NewRow` plus a `Value` with `linkTo` (nested LinkedCommand). A plain FieldName/ObjectName `Value` updates the grid's current row.
+- Unit tests mock HTTP. `session-pool.integration.test.ts` talks to Redis only and is excluded from `npm test`.

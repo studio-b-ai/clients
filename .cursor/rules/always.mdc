@@ -1,0 +1,15 @@
+---
+description: Safety rules for every task in this public repository
+alwaysApply: true
+---
+
+- This repository is public. No business facts, hostnames, customer names, internal ids, incident details, or secrets in code, tests, fixtures, or pull requests. Synthetic data only.
+- Open a pull request. Do not push to `main` or `master`, force-push, merge, dispatch a workflow, or run `npm publish`.
+- Do not add `box`, `hold`, `bugsquasher`, `bugsquasher-queued`, or an `autorelease:` label.
+- No live calls from tests or from the shell. Use recorded fixtures.
+- Do not add another Acumatica login, `new SessionPool(`, SOAP login, or OData Basic-Auth. Those call sites already live under `src/acumatica/`.
+- Run `npm ci --no-audit --no-fund`, `npx tsc --noEmit`, `npm run build`, and `npm test` (Node 22). Paste the commands and results in the pull request. If a check fails, fix it. Do not skip it.
+- Do not hand-edit `CHANGELOG.md` or the package version. Do not enable Renovate automerge.
+- Do not edit `.github/workflows/**` unless the pull request names the person who approved it.
+- Name a model tier when a model choice is required. Do not hardcode a vendor model name. The tier map is the owner's `models.md` (not in this repository).
+- If the safe action is unclear, stop and ask in the pull request.

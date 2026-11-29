@@ -1,0 +1,4 @@
+{
+  "name": "clients",
+  "install": "npm ci --no-audit --no-fund && npx tsc --noEmit && npm run build && npm test"
+}

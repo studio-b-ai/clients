@@ -1,0 +1,19 @@
+# Read from the pull request's base branch, so this PR cannot change its own review.
+# Autofix stays off. The team "Public repositories" switch is a dashboard setting, not this file.
+# https://cursor.com/docs/bugbot
+version: 1
+
+triggers:
+  drafts: false
+  frequency: everyPush
+
+review:
+  effort: high
+  incremental: true
+
+prSummary:
+  mode: comment
+  riskScore: true
+
+autofix:
+  mode: disabled
