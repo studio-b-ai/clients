@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeShellExecution": [
+      {
+        "command": "python3 .cursor/hooks/deny-live-actions.py",
+        "failClosed": true,
+        "timeout": 10
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "python3 .cursor/hooks/no-new-acumatica-session.py",
+        "matcher": "Write|StrReplace|ApplyPatch|Edit|Delete|MCP:",
+        "failClosed": true,
+        "timeout": 10
+      }
+    ]
+  }
+}
