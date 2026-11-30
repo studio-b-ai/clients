@@ -186,6 +186,63 @@ describeRedis('SessionPool (Redis integration)', () => {
     await pool.checkin(h2);
   });
 
+  it('a reclaimed caller\'s late checkin leaves the new holder\'s checkout intact', async () => {
+    const pool = await ready(
+      trackPool(makePool({ maxSize: 1, staleCheckoutMs: 1_000, checkoutTimeoutMs: 200, pollIntervalMs: 50 })),
+    );
+    pool._setLoginFn(async () => '.ASPXAUTH=lease-cookie');
+    const slotHash = (id: string) => `${pool.keyPrefix}:slot:${id}`;
+
+    const caller1 = await pool.checkout();
+    await cleanupRedis.hset(slotHash(caller1.slotId), 'checkedOutAt', String(Date.now() - 2_000));
+
+    const caller2 = await pool.checkout();
+    expect(caller2.slotId).toBe(caller1.slotId);
+    expect(await pool.renewLease(caller1)).toBe(false);
+
+    await pool.checkin(caller1);
+    const afterLateCheckin = await cleanupRedis.hgetall(slotHash(caller2.slotId));
+    expect(afterLateCheckin.checkedOutBy).toBe('integration-test');
+    expect(afterLateCheckin.leaseToken).toBe(caller2.leaseToken);
+    await expect(pool.checkout()).rejects.toThrow(SessionPoolExhaustedError);
+
+    await pool.checkin(caller2);
+    const afterCheckin = await cleanupRedis.hgetall(slotHash(caller2.slotId));
+    expect(afterCheckin.checkedOutBy).toBe('');
+    expect(afterCheckin.leaseToken).toBe('');
+  });
+
+  it('withSession heartbeat keeps a call past staleCheckoutMs from being reclaimed', async () => {
+    const pool = await ready(
+      trackPool(makePool({
+        maxSize: 1, staleCheckoutMs: 150, leaseHeartbeatMs: 30, checkoutTimeoutMs: 400, pollIntervalMs: 25,
+      })),
+    );
+    pool._setLoginFn(async () => '.ASPXAUTH=heartbeat-cookie');
+
+    let secondCaller: Promise<unknown> | undefined;
+    await pool.withSession(async () => {
+      secondCaller = pool.checkout().then(() => 'reclaimed', (err) => err);
+      await new Promise((r) => setTimeout(r, 600));
+    });
+
+    expect(await secondCaller).toBeInstanceOf(SessionPoolExhaustedError);
+    expect((await pool.status()).available).toBe(1);
+  });
+
+  it('checkin on an evicted slot does not recreate the hash (no zombie)', async () => {
+    const pool = await ready(trackPool(makePool()));
+    pool._setLoginFn(async () => '.ASPXAUTH=zombie-cookie');
+
+    const handle = await pool.checkout();
+    const key = `${pool.keyPrefix}:slot:${handle.slotId}`;
+    await cleanupRedis.srem(`${pool.keyPrefix}:slots`, handle.slotId);
+    await cleanupRedis.del(key);
+
+    await pool.checkin(handle);
+    expect(await cleanupRedis.exists(key)).toBe(0);
+  });
+
   it('should evict slot and remove from Redis', async () => {
     const pool = await ready(trackPool(makePool()));
     let callCount = 0;
