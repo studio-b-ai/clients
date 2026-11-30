@@ -190,8 +190,10 @@ describe('withSession heartbeat', () => {
     expect(redis._store.get(retrySlotKey)!.get('checkedOutBy')).toBe('');
   });
 
-  it('defaults leaseHeartbeatMs to staleCheckoutMs / 3; 0 disables it', async () => {
-    expect(makePool(null, { staleCheckoutMs: 120_000 }).leaseHeartbeatMs).toBe(40_000);
+  it('defaults leaseHeartbeatMs to min(staleCheckoutMs / 3, 30 s); 0 disables it', async () => {
+    expect(makePool(null, { staleCheckoutMs: 60_000 }).leaseHeartbeatMs).toBe(20_000);
+    expect(makePool(null, { staleCheckoutMs: 120_000 }).leaseHeartbeatMs).toBe(30_000);
+    expect(makePool(null, { staleCheckoutMs: 330_000 }).leaseHeartbeatMs).toBe(30_000);
     expect(makePool(null, { staleCheckoutMs: 300_000, leaseHeartbeatMs: 0 }).leaseHeartbeatMs).toBe(0);
 
     const redis = makeFakeRedis();

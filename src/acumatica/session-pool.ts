@@ -105,8 +105,13 @@ export interface PoolConfig {
   staleCheckoutMs?: number;
   /**
    * How often withSession() renews the lease of an in-flight checkout (ms).
-   * Default: staleCheckoutMs / 3. Set to 0 to disable the heartbeat, in which
-   * case staleCheckoutMs must exceed the longest upstream request.
+   * Default: min(staleCheckoutMs / 3, 30_000). Set to 0 to disable the
+   * heartbeat, in which case staleCheckoutMs must exceed the longest upstream
+   * request.
+   *
+   * A pool reclaims by its OWN staleCheckoutMs, including slots held by other
+   * pools on the same Redis prefix, so this must stay below the smallest
+   * staleCheckoutMs of any pool sharing the prefix.
    */
   leaseHeartbeatMs?: number;
   /** Max time to wait for a slot (ms). Default: 30_000 */
@@ -458,7 +463,7 @@ export class SessionPool {
     this.staleCheckoutMs = config.staleCheckoutMs ?? 120_000;
     this.leaseHeartbeatMs = Math.max(
       0,
-      config.leaseHeartbeatMs ?? Math.floor(this.staleCheckoutMs / 3),
+      config.leaseHeartbeatMs ?? Math.min(Math.floor(this.staleCheckoutMs / 3), 30_000),
     );
     this.checkoutTimeoutMs = config.checkoutTimeoutMs ?? 30_000;
     this.pollIntervalMs = config.pollIntervalMs ?? 2_000;
