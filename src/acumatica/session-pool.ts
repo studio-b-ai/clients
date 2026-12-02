@@ -25,6 +25,13 @@
  *      NOT in the :slots set, no cookie field, lastUsedAt older than
  *      staleCheckoutMs. Active cookied/in-set slots are never touched.
  *
+ * Checkout leases (2026-11-30): every checkout writes a unique `leaseToken`
+ * to the slot hash. checkin() and renewLease() act only while the token still
+ * matches, so a caller whose slot was reclaimed cannot free it from under the
+ * new holder. withSession() renews `checkedOutAt` every leaseHeartbeatMs while
+ * fn runs, so staleCheckoutMs only reclaims slots whose holder stopped
+ * heartbeating (crashed process), never a slow call that is still in flight.
+ *
  * Login lockout backoff (2026-11-17): when Acumatica refuses a pool login
  * (locked out or disabled), new logins pause for loginLockoutBackoffMs
  * (default 60s). Checkouts during the pause throw AccountLockedError without
@@ -54,6 +61,12 @@ export interface SessionHandle {
   checkedOutBy: string;
   checkedOutAt: number;
   degraded: boolean;
+  /**
+   * Unique per checkout. `checkedOutBy` is the serviceId, which every caller
+   * in a process shares, so only this token tells two holders of a slot apart.
+   * checkin() and renewLease() act only while the slot still carries it.
+   */
+  leaseToken: string;
 }
 
 export interface PoolEvent {
@@ -79,8 +92,28 @@ export interface PoolConfig {
   redisUrl: string;
   /** Service identifier for checkout tracking */
   serviceId: string;
-  /** How long before a checked-out slot is considered stale (ms). Default: 120_000 */
+  /**
+   * How long since a checkout's last heartbeat before another caller may
+   * reclaim the slot (ms). Default: 120_000.
+   *
+   * withSession() renews the lease every `leaseHeartbeatMs` while `fn` runs,
+   * so a live call is not reclaimed however long it takes; this only frees
+   * slots whose holder died. Callers that use checkout()/checkin() directly
+   * must call renewLease() themselves, or set this above their longest
+   * upstream request.
+   */
   staleCheckoutMs?: number;
+  /**
+   * How often withSession() renews the lease of an in-flight checkout (ms).
+   * Default: min(staleCheckoutMs / 3, 30_000). Set to 0 to disable the
+   * heartbeat, in which case staleCheckoutMs must exceed the longest upstream
+   * request.
+   *
+   * A pool reclaims by its OWN staleCheckoutMs, including slots held by other
+   * pools on the same Redis prefix, so this must stay below the smallest
+   * staleCheckoutMs of any pool sharing the prefix.
+   */
+  leaseHeartbeatMs?: number;
   /** Max time to wait for a slot (ms). Default: 30_000 */
   checkoutTimeoutMs?: number;
   /** Polling interval when waiting for a slot (ms). Default: 2_000 */
@@ -210,8 +243,9 @@ function loginFailuresKey(prefix: string): string {
 
 /**
  * CHECKOUT_LUA: Find an available slot (checkedOutBy == "") or reclaim a stale one.
- * KEYS[1] = slotsKey, ARGV[1] = keyPrefix, ARGV[2] = serviceId, ARGV[3] = now, ARGV[4] = staleMs
- * Returns: [slotId, cookie] or [nil] if none available.
+ * KEYS[1] = slotsKey, ARGV[1] = keyPrefix, ARGV[2] = serviceId, ARGV[3] = now, ARGV[4] = staleMs,
+ * ARGV[5] = ttlSeconds, ARGV[6] = leaseToken
+ * Returns: [slotId, cookie, reclaimed ('1' | '0')] or [nil] if none available.
  */
 const CHECKOUT_LUA = `
   local slotsKey = KEYS[1]
@@ -220,6 +254,7 @@ const CHECKOUT_LUA = `
   local now = tonumber(ARGV[3])
   local staleMs = tonumber(ARGV[4])
   local ttlSeconds = tonumber(ARGV[5])
+  local leaseToken = ARGV[6]
 
   local slotIds = redis.call('SMEMBERS', slotsKey)
   for _, sid in ipairs(slotIds) do
@@ -227,19 +262,20 @@ const CHECKOUT_LUA = `
     local checkedOutBy = redis.call('HGET', sk, 'checkedOutBy')
     if checkedOutBy == '' or checkedOutBy == false then
       -- Available slot: check it out
-      redis.call('HSET', sk, 'checkedOutBy', serviceId, 'checkedOutAt', tostring(now))
+      redis.call('HSET', sk, 'checkedOutBy', serviceId, 'checkedOutAt', tostring(now), 'leaseToken', leaseToken)
       if ttlSeconds > 0 then redis.call('EXPIRE', sk, ttlSeconds) end
       local cookie = redis.call('HGET', sk, 'cookie')
-      return {sid, cookie or ''}
+      return {sid, cookie or '', '0'}
     else
       -- Check for stale checkout
       local checkedOutAt = tonumber(redis.call('HGET', sk, 'checkedOutAt') or '0')
       if checkedOutAt > 0 and (now - checkedOutAt) > staleMs then
-        -- Reclaim stale slot
-        redis.call('HSET', sk, 'checkedOutBy', serviceId, 'checkedOutAt', tostring(now))
+        -- Reclaim stale slot. The new lease token makes the previous holder's
+        -- late checkin / heartbeat a no-op.
+        redis.call('HSET', sk, 'checkedOutBy', serviceId, 'checkedOutAt', tostring(now), 'leaseToken', leaseToken)
         if ttlSeconds > 0 then redis.call('EXPIRE', sk, ttlSeconds) end
         local cookie = redis.call('HGET', sk, 'cookie')
-        return {sid, cookie or ''}
+        return {sid, cookie or '', '1'}
       end
     end
   end
@@ -247,16 +283,40 @@ const CHECKOUT_LUA = `
 `;
 
 /**
- * CHECKIN_LUA: Return a slot to the pool.
- * KEYS[1] = slotKey, ARGV[1] = now
- * NOTE: HSET creates the hash if absent. For evicted slots this produces an
- * orphan. Fix (v1.2.0): withSession skips checkin for evicted handles via
- * _evictedSlotIds so this code path is no longer reached for evicted slots.
+ * CHECKIN_LUA: Return a slot to the pool, but only if the caller still holds
+ * the lease. A caller whose slot was reclaimed (or evicted) gets 0 and the
+ * slot is left untouched, so it can never free a slot another caller now
+ * holds. A missing hash also returns 0, so checkin never recreates an evicted
+ * slot as a zombie hash.
+ * KEYS[1] = slotKey, ARGV[1] = now, ARGV[2] = ttlSeconds, ARGV[3] = leaseToken
+ * Returns: 1 if checked in, 0 if the lease was no longer held.
  */
 const CHECKIN_LUA = `
   local sk = KEYS[1]
   local ttlSeconds = tonumber(ARGV[2])
-  redis.call('HSET', sk, 'checkedOutBy', '', 'checkedOutAt', '0', 'lastUsedAt', ARGV[1])
+  local leaseToken = ARGV[3]
+  if leaseToken == '' or redis.call('HGET', sk, 'leaseToken') ~= leaseToken then
+    return 0
+  end
+  redis.call('HSET', sk, 'checkedOutBy', '', 'checkedOutAt', '0', 'leaseToken', '', 'lastUsedAt', ARGV[1])
+  if ttlSeconds > 0 then redis.call('EXPIRE', sk, ttlSeconds) end
+  return 1
+`;
+
+/**
+ * RENEW_LEASE_LUA: Heartbeat for an in-flight checkout. Moves checkedOutAt
+ * forward so CHECKOUT_LUA does not treat a live call as stale.
+ * KEYS[1] = slotKey, ARGV[1] = leaseToken, ARGV[2] = now, ARGV[3] = ttlSeconds
+ * Returns: 1 if renewed, 0 if the lease was no longer held.
+ */
+const RENEW_LEASE_LUA = `
+  local sk = KEYS[1]
+  local leaseToken = ARGV[1]
+  local ttlSeconds = tonumber(ARGV[3])
+  if leaseToken == '' or redis.call('HGET', sk, 'leaseToken') ~= leaseToken then
+    return 0
+  end
+  redis.call('HSET', sk, 'checkedOutAt', ARGV[2])
   if ttlSeconds > 0 then redis.call('EXPIRE', sk, ttlSeconds) end
   return 1
 `;
@@ -265,7 +325,7 @@ const CHECKIN_LUA = `
  * CREATE_SLOT_LUA: Create a new slot and add to the index.
  * KEYS[1] = slotsKey, KEYS[2] = slotKey
  * ARGV[1] = slotId, ARGV[2] = cookie, ARGV[3] = serviceId, ARGV[4] = now,
- * ARGV[5] = ttlSeconds (0 = no TTL)
+ * ARGV[5] = ttlSeconds (0 = no TTL), ARGV[6] = leaseToken
  */
 const CREATE_SLOT_LUA = `
   local slotsKey = KEYS[1]
@@ -275,6 +335,7 @@ const CREATE_SLOT_LUA = `
   local serviceId = ARGV[3]
   local now = ARGV[4]
   local ttlSeconds = tonumber(ARGV[5])
+  local leaseToken = ARGV[6]
 
   redis.call('SADD', slotsKey, slotId)
   redis.call('HSET', sk,
@@ -282,7 +343,8 @@ const CREATE_SLOT_LUA = `
     'createdAt', now,
     'lastUsedAt', now,
     'checkedOutBy', serviceId,
-    'checkedOutAt', now)
+    'checkedOutAt', now,
+    'leaseToken', leaseToken)
   if ttlSeconds > 0 then
     redis.call('EXPIRE', sk, ttlSeconds)
   end
@@ -329,12 +391,17 @@ const EVICT_IDLE_LUA = `
   return false
 `;
 
+/** CHECKOUT_LUA reply: [slotId, cookie, reclaimed] or [null]. */
+type CheckoutResult = [string | null, string?, string?];
+
 // -- SessionPool --
 
 export class SessionPool {
   readonly account: string;
   readonly maxSize: number;
   readonly staleCheckoutMs: number;
+  /** withSession() lease renewal interval in milliseconds. 0 = disabled. */
+  readonly leaseHeartbeatMs: number;
   readonly checkoutTimeoutMs: number;
   readonly pollIntervalMs: number;
   readonly redisReadyTimeoutMs: number;
@@ -364,7 +431,10 @@ export class SessionPool {
   readonly circuitBreaker: AcumaticaCircuitBreaker;
 
   /** In-memory slot store for degraded mode (no Redis) */
-  private localSlots = new Map<string, { cookie: string; checkedOutBy: string; checkedOutAt: number; createdAt: number }>();
+  private localSlots = new Map<
+    string,
+    { cookie: string; checkedOutBy: string; checkedOutAt: number; createdAt: number; leaseToken?: string }
+  >();
 
   /**
    * Slot IDs evicted during the current withSession invocation.
@@ -391,6 +461,10 @@ export class SessionPool {
     this.redisUrl = config.redisUrl;
     this.serviceId = config.serviceId;
     this.staleCheckoutMs = config.staleCheckoutMs ?? 120_000;
+    this.leaseHeartbeatMs = Math.max(
+      0,
+      config.leaseHeartbeatMs ?? Math.min(Math.floor(this.staleCheckoutMs / 3), 30_000),
+    );
     this.checkoutTimeoutMs = config.checkoutTimeoutMs ?? 30_000;
     this.pollIntervalMs = config.pollIntervalMs ?? 2_000;
     this.redisReadyTimeoutMs = config.redisReadyTimeoutMs ?? 5_000;
@@ -970,18 +1044,10 @@ export class SessionPool {
     // Catch synchronous Redis connection errors: ioredis throws before the
     // async 'error' event fires when enableOfflineQueue=false and the socket
     // is gone, so this.degraded is still false at throw time.
-    let result: [string | null, string?];
+    const leaseToken = randomUUID();
+    let result: CheckoutResult;
     try {
-      result = await redis.eval(
-        CHECKOUT_LUA,
-        1,
-        slotsKey(this.keyPrefix),
-        this.keyPrefix,
-        this.serviceId,
-        String(Date.now()),
-        String(this.staleCheckoutMs),
-        this.slotTtlMs > 0 ? String(Math.ceil(this.slotTtlMs / 1000)) : '0',
-      ) as [string | null, string?];
+      result = await this.evalCheckout(redis, leaseToken);
     } catch (err) {
       if (this.isRedisConnectionError(err)) {
         this.degraded = true;
@@ -996,13 +1062,7 @@ export class SessionPool {
 
     if (result[0]) {
       this.log.debug({ slotId: result[0] }, 'Checked out existing slot');
-      return {
-        slotId: result[0],
-        cookie: result[1] ?? '',
-        checkedOutBy: this.serviceId,
-        checkedOutAt: Date.now(),
-        degraded: false,
-      };
+      return this.redisHandle(result, leaseToken);
     }
 
     // No available slot — check if under capacity.
@@ -1041,6 +1101,7 @@ export class SessionPool {
           this.serviceId,
           now,
           ttlSeconds,
+          leaseToken,
         );
       } catch (err) {
         if (this.isRedisConnectionError(err)) {
@@ -1057,6 +1118,7 @@ export class SessionPool {
             checkedOutBy: this.serviceId,
             checkedOutAt: Date.now(),
             createdAt: Date.now(),
+            leaseToken,
           });
           return {
             slotId: degradedSlotId,
@@ -1064,6 +1126,7 @@ export class SessionPool {
             checkedOutBy: this.serviceId,
             checkedOutAt: Date.now(),
             degraded: true,
+            leaseToken,
           };
         }
         throw err;
@@ -1076,15 +1139,46 @@ export class SessionPool {
         checkedOutBy: this.serviceId,
         checkedOutAt: Date.now(),
         degraded: false,
+        leaseToken,
       };
     }
 
     // At capacity — enter polling loop (backpressure)
-    return this.waitForSlot(redis, started);
+    return this.waitForSlot(redis, started, leaseToken);
+  }
+
+  private async evalCheckout(redis: Redis, leaseToken: string): Promise<CheckoutResult> {
+    return (await redis.eval(
+      CHECKOUT_LUA,
+      1,
+      slotsKey(this.keyPrefix),
+      this.keyPrefix,
+      this.serviceId,
+      String(Date.now()),
+      String(this.staleCheckoutMs),
+      this.slotTtlMs > 0 ? String(Math.ceil(this.slotTtlMs / 1000)) : '0',
+      leaseToken,
+    )) as CheckoutResult;
+  }
+
+  private redisHandle(result: CheckoutResult, leaseToken: string): SessionHandle {
+    const slotId = result[0] as string;
+    if (result[2] === '1') {
+      this.log.warn({ slotId, staleCheckoutMs: this.staleCheckoutMs }, 'Reclaimed stale pool slot');
+      this.emit('stale_reclaimed', `Reclaimed stale slot ${slotId}`);
+    }
+    return {
+      slotId,
+      cookie: result[1] ?? '',
+      checkedOutBy: this.serviceId,
+      checkedOutAt: Date.now(),
+      degraded: false,
+      leaseToken,
+    };
   }
 
   /** Poll for an available slot until one frees up or timeout */
-  private async waitForSlot(redis: Redis, started: number): Promise<SessionHandle> {
+  private async waitForSlot(redis: Redis, started: number, leaseToken: string): Promise<SessionHandle> {
     while (true) {
       const elapsed = Date.now() - started;
       if (elapsed > this.checkoutTimeoutMs) {
@@ -1095,18 +1189,9 @@ export class SessionPool {
       await new Promise((r) => setTimeout(r, this.pollIntervalMs));
 
       // Same synchronous-throw guard for CHECKOUT_LUA inside the poll loop.
-      let result: [string | null, string?];
+      let result: CheckoutResult;
       try {
-        result = await redis.eval(
-          CHECKOUT_LUA,
-          1,
-          slotsKey(this.keyPrefix),
-          this.keyPrefix,
-          this.serviceId,
-          String(Date.now()),
-          String(this.staleCheckoutMs),
-          this.slotTtlMs > 0 ? String(Math.ceil(this.slotTtlMs / 1000)) : '0',
-        ) as [string | null, string?];
+        result = await this.evalCheckout(redis, leaseToken);
       } catch (err) {
         if (this.isRedisConnectionError(err)) {
           this.degraded = true;
@@ -1121,49 +1206,104 @@ export class SessionPool {
 
       if (result[0]) {
         this.log.debug({ slotId: result[0], waitMs: Date.now() - started }, 'Checked out slot after wait');
-        return {
-          slotId: result[0],
-          cookie: result[1] ?? '',
-          checkedOutBy: this.serviceId,
-          checkedOutAt: Date.now(),
-          degraded: false,
-        };
+        return this.redisHandle(result, leaseToken);
       }
     }
   }
 
-  /** Return a session slot to the pool */
+  /**
+   * Return a session slot to the pool. A no-op if the slot was reclaimed by
+   * another caller or evicted since this handle checked it out.
+   */
   async checkin(handle: SessionHandle): Promise<void> {
-    if (handle.degraded && !this.degraded) {
-      // The pool recovered while this in-memory session was checked out.
-      // Don't keep it: Redis can't see it, so it would hold a seat the
-      // other pools on this account don't know about.
-      this.localSlots.delete(handle.slotId);
-      await this.logoutSession(handle.cookie).catch(() => {});
-      return;
-    }
-
     if (handle.degraded) {
-      this.localSlots.set(handle.slotId, {
-        cookie: handle.cookie,
-        checkedOutBy: '',
-        checkedOutAt: 0,
-        createdAt: Date.now(),
-      });
+      const slot = this.localSlots.get(handle.slotId);
+      if (!slot || slot.leaseToken !== handle.leaseToken) {
+        this.log.warn({ slotId: handle.slotId }, 'Checkin skipped: lease no longer held (degraded)');
+        return;
+      }
+      if (!this.degraded) {
+        // The pool recovered while this in-memory session was checked out.
+        // Don't keep it: Redis can't see it, so it would hold a seat the
+        // other pools on this account don't know about.
+        this.localSlots.delete(handle.slotId);
+        await this.logoutSession(handle.cookie).catch(() => {});
+        return;
+      }
+      slot.checkedOutBy = '';
+      slot.checkedOutAt = 0;
+      slot.leaseToken = '';
       return;
     }
 
     const redis = this.getRedis();
     if (!redis || this.degraded) return;
 
-    await redis.eval(
+    const released = await redis.eval(
       CHECKIN_LUA,
       1,
       slotKey(this.keyPrefix, handle.slotId),
       String(Date.now()),
       this.slotTtlMs > 0 ? String(Math.ceil(this.slotTtlMs / 1000)) : '0',
+      handle.leaseToken ?? '',
     );
-    this.log.debug({ slotId: handle.slotId }, 'Checked in slot');
+    if (released === 1) {
+      this.log.debug({ slotId: handle.slotId }, 'Checked in slot');
+    } else {
+      this.log.warn({ slotId: handle.slotId }, 'Checkin skipped: lease no longer held');
+    }
+  }
+
+  /**
+   * Move an in-flight checkout's `checkedOutAt` forward so it is not reclaimed
+   * as stale. withSession() calls this on a timer; callers that hold a handle
+   * from checkout() directly should call it at least every staleCheckoutMs.
+   * Returns false if the lease is no longer held (reclaimed or evicted) or
+   * could not be renewed because Redis is unavailable.
+   */
+  async renewLease(handle: SessionHandle): Promise<boolean> {
+    if (handle.degraded) {
+      const slot = this.localSlots.get(handle.slotId);
+      if (!slot || slot.leaseToken !== handle.leaseToken) return false;
+      slot.checkedOutAt = Date.now();
+      return true;
+    }
+
+    const redis = this.getRedis();
+    if (!redis || this.degraded) return false;
+
+    const renewed = await redis.eval(
+      RENEW_LEASE_LUA,
+      1,
+      slotKey(this.keyPrefix, handle.slotId),
+      handle.leaseToken ?? '',
+      String(Date.now()),
+      this.slotTtlMs > 0 ? String(Math.ceil(this.slotTtlMs / 1000)) : '0',
+    );
+    return renewed === 1;
+  }
+
+  /** Renew the handle's lease every leaseHeartbeatMs. Returns the stop function. */
+  private startLeaseHeartbeat(handle: SessionHandle): () => void {
+    if (this.leaseHeartbeatMs <= 0) return () => {};
+    let stopped = false;
+    let warned = false;
+    const timer = setInterval(() => {
+      void this.renewLease(handle)
+        .then((renewed) => {
+          if (renewed || stopped || warned) return;
+          warned = true;
+          this.log.warn({ slotId: handle.slotId }, 'Lease heartbeat failed: slot no longer held by this call');
+        })
+        .catch((err) => {
+          this.log.debug({ slotId: handle.slotId, err: (err as Error).message }, 'Lease heartbeat error');
+        });
+    }, this.leaseHeartbeatMs);
+    timer.unref();
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
   }
 
   /**
@@ -1178,15 +1318,20 @@ export class SessionPool {
    * in the :slots set — accumulating into the ~89 orphan keys observed in
    * production (2026-06-04). `_evictedSlotIds` tracks evictions within this
    * call so the finally block can skip them safely.
+   *
+   * While fn runs, the lease is renewed every leaseHeartbeatMs so a slow
+   * upstream call is never reclaimed and handed to a second caller.
    */
   async withSession<T>(fn: (handle: SessionHandle) => Promise<T>): Promise<T> {
     const handle = await this.checkout();
     // Clear any stale tracking from a previous call on this pool instance
     this._evictedSlotIds.delete(handle.slotId);
+    const stopHeartbeat = this.startLeaseHeartbeat(handle);
 
     try {
       return await fn(handle);
     } catch (err) {
+      stopHeartbeat();
       // AccountLockedError: evict all slots, trip circuit breaker
       if (err instanceof AccountLockedError) {
         await this.evictAllSlots();
@@ -1204,18 +1349,21 @@ export class SessionPool {
 
         // Retry once with a fresh slot
         const retryHandle = await this.checkout();
+        const stopRetryHeartbeat = this.startLeaseHeartbeat(retryHandle);
         try {
           return await fn(retryHandle);
         } finally {
+          stopRetryHeartbeat();
           await this.checkin(retryHandle);
         }
       }
 
       throw err;
     } finally {
-      // Skip checkin if this handle was evicted above.
-      // Calling checkin on an evicted (DEL'd) slot key would let CHECKIN_LUA's
-      // HSET recreate the key as a zombie hash (no cookie, not in :slots set).
+      stopHeartbeat();
+      // Skip checkin if this handle was evicted above. CHECKIN_LUA is also a
+      // no-op on a missing hash; this guard keeps pools on older library
+      // versions sharing the prefix from seeing a checkin on a DEL'd key.
       if (!this._evictedSlotIds.has(handle.slotId)) {
         await this.checkin(handle);
       }
@@ -1345,32 +1493,27 @@ export class SessionPool {
 
       // Try to reuse a local available slot, or reclaim stale
       for (const [sid, slot] of this.localSlots) {
-        if (slot.checkedOutBy === '') {
-          slot.checkedOutBy = this.serviceId;
-          slot.checkedOutAt = now;
-          this.log.debug({ slotId: sid }, 'Reused local slot (degraded)');
-          return {
-            slotId: sid,
-            cookie: slot.cookie,
-            checkedOutBy: this.serviceId,
-            checkedOutAt: now,
-            degraded: true,
-          };
-        }
-        // Check for stale checkout
-        if (slot.checkedOutAt > 0 && (now - slot.checkedOutAt) > this.staleCheckoutMs) {
-          slot.checkedOutBy = this.serviceId;
-          slot.checkedOutAt = now;
-          this.log.debug({ slotId: sid }, 'Reclaimed stale local slot (degraded)');
+        const available = slot.checkedOutBy === '';
+        const stale = !available && slot.checkedOutAt > 0 && (now - slot.checkedOutAt) > this.staleCheckoutMs;
+        if (!available && !stale) continue;
+        const leaseToken = randomUUID();
+        slot.checkedOutBy = this.serviceId;
+        slot.checkedOutAt = now;
+        slot.leaseToken = leaseToken;
+        if (stale) {
+          this.log.warn({ slotId: sid }, 'Reclaimed stale local slot (degraded)');
           this.emit('stale_reclaimed', `Reclaimed stale slot ${sid}`);
-          return {
-            slotId: sid,
-            cookie: slot.cookie,
-            checkedOutBy: this.serviceId,
-            checkedOutAt: now,
-            degraded: true,
-          };
+        } else {
+          this.log.debug({ slotId: sid }, 'Reused local slot (degraded)');
         }
+        return {
+          slotId: sid,
+          cookie: slot.cookie,
+          checkedOutBy: this.serviceId,
+          checkedOutAt: now,
+          degraded: true,
+          leaseToken,
+        };
       }
 
       // Under capacity — login and create new slot
@@ -1384,11 +1527,13 @@ export class SessionPool {
           this.pendingLogins--;
         }
         const slotId = `degraded-${randomUUID().slice(0, 8)}`;
+        const leaseToken = randomUUID();
         this.localSlots.set(slotId, {
           cookie,
           checkedOutBy: this.serviceId,
           checkedOutAt: now,
           createdAt: now,
+          leaseToken,
         });
         return {
           slotId,
@@ -1396,6 +1541,7 @@ export class SessionPool {
           checkedOutBy: this.serviceId,
           checkedOutAt: now,
           degraded: true,
+          leaseToken,
         };
       }
 
