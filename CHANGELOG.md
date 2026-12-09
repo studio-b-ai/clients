@@ -5,6 +5,13 @@ All notable changes to `@studio-b-ai/clients` are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.3](https://github.com/studio-b-ai/clients/compare/v1.4.2...v1.4.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* **acumatica:** give each pool checkout a lease token and heartbeat in-flight sessions ([#60](https://github.com/studio-b-ai/clients/issues/60)) ([a8ebb81](https://github.com/studio-b-ai/clients/commit/a8ebb811050ac04410aee8fa1dbeafaa561bf4af))
+
 ## [1.4.3](https://github.com/studio-b-ai/clients/compare/v1.4.2...v1.4.3) (2026-12-02)
 
 
